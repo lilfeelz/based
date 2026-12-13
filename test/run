@@ -53,7 +53,7 @@ has "$out" "$tilde/Notes"
 has "$out" "$tilde/Notes/topic"
 has "$out" "$tilde/Workspaces/ctx/proj"
 
-# m & j: list, attach via stdin/arg, detach, delete via stdin
+# m & j: list, attach, detach, delete
 # macOS uses the same session backend as Linux and Termux.
 mock uname <<'EOF'
 printf 'Darwin\n'
@@ -68,9 +68,12 @@ eq "$(m demo)" "zmx:attach demo dvtm -m ^G"
 eq "$(m list)" "zmx:list --short"
 eq "$(printf '' | m attach)" ""
 eq "$(printf '%s\n' "$tilde/Workspaces/ctx/demo" | m attach)" "zmx:attach demo dvtm -m ^G"
+eq "$(m attach one </dev/null)" "zmx:attach one dvtm -m ^G"
 eq "$(j demo)" "zmx:attach demo dvtm -m ^G"
 eq "$(m detach)" "zmx:detach"
 eq "$(printf 'one\ntwo\n' | m delete)" "$(printf 'zmx:kill one\nzmx:kill two')"
+eq "$(m delete one two </dev/null)" "$(printf 'zmx:kill one\nzmx:kill two')"
+eq "$(m delete "$tilde/Workspaces/ctx/demo" </dev/null)" "zmx:kill demo"
 
 # New sessions are created outside the current session before switching.
 mock zmx <<'EOF'
@@ -84,6 +87,10 @@ EOF
 eq "$(m "$HOME/Workspaces/ctx/demo")" "zmx:attach demo dvtm -m ^G"
 demo_dir=$(CDPATH='' cd -- "$HOME/Workspaces/ctx/demo" && pwd -P)
 eq "$(cat "$HOME/created-session")" "$demo_dir|attach demo dvtm -m ^G"
+mkdir "$t/user-home"
+home_dir=$(CDPATH='' cd -- "$t/user-home" && pwd -P)
+eq "$(HOME="$home_dir" m "$tilde")" "zmx:attach home dvtm -m ^G"
+eq "$(cat "$home_dir/created-session")" "$home_dir|attach home dvtm -m ^G"
 python3 "$root/test/mux.py" "$root"
 
 # d: lists ssh hosts and connects
@@ -100,17 +107,35 @@ eq "$(d list)" "ssh:-t -- list"
 eq "$(printf 'pixel\n' | d --)" "ssh:-t -- pixel"
 eq "$(printf 'pixel\n' | d -- j)" "ssh:-t -- pixel j"
 eq "$(d book -- m)" "ssh:-t -- book m"
+eq "$(d book m)" "ssh:-t -- book m"
 eq "$(d book)" "ssh:-t -- book"
 eq "$(printf '' | d --)" ""
 if d -bad >/dev/null 2>&1; then fail "d accepted an option as host"; fi
+mock tailscale <<'EOF'
+[ "$*" = 'status --self=false' ] || exit 2
+printf '100.64.0.1 book user linux -\n100.64.0.2 tablet user android -\n'
+EOF
+eq "$(d </dev/null)" "$(printf 'book\npixel\ntablet')"
+eq "$(SSH_CONFIG="$t/missing_ssh_config" d </dev/null)" "$(printf 'book\ntablet')"
 
-# k: list, delete via stdin, edit
+# k: list, delete, edit, unknown operation
 mkdir -p "$BASED_CONFIG"
-printf 'nvim\t<Space>ff\tfiles\nzsh\tf\tfd\nzsh\ts\trg\n' >"$BASED_CONFIG/keybinds.tsv"
+unset BASED_KEYBINDS
+printf '# comment\n\nnvim\t<Space>ff\tfiles\n  # indented comment\n  \nzsh\tf\tfd\nzsh\ts\trg\n' >"$BASED_CONFIG/keybinds.tsv"
+eq "$(k list)" "$(printf 'nvim\t<Space>ff\tfiles\nzsh\tf\tfd\nzsh\ts\trg')"
 eq "$(k list zsh | wc -l | tr -d ' ')" "2"
+BASED_KEYBINDS="$t/missing_keybinds.tsv" k list >"$t/k-list.out" || fail "k list failed with missing keybinds"
+[ ! -s "$t/k-list.out" ] || fail "k list produced output with missing keybinds"
 printf 'zsh\tf\tfd\n' | k delete
 eq "$(k list)" "$(printf 'nvim\t<Space>ff\tfiles\nzsh\ts\trg')"
+k delete nvim '<Space>ff' </dev/null
+eq "$(k list)" "$(printf 'zsh\ts\trg')"
 eq "$(EDITOR="echo" k edit zsh)" "$BASED_CONFIG/zshrc"
+eq "$(EDITOR="echo" k edit nvim)" "$BASED_NVIM_CONFIG/init.lua"
+eq "$(EDITOR="echo" k edit)" "$BASED_CONFIG/keybinds.tsv"
+status=0
+k unknown >/dev/null 2>&1 || status=$?
+eq "$status" 2
 
 # install/common.sh config
 cfg_home="$t/cfg-home"
@@ -134,6 +159,32 @@ eq "$(make -s --no-print-directory -C "$root" stop ENGINE=docker)" "docker:rm -f
 if BASED_CONTAINER=docker "$root/run" unknown >/dev/null 2>&1; then
   fail "run accepted an unknown operation"
 fi
+
+# run: record Docker calls even when the runner redirects their output.
+mock docker <<'EOF'
+printf 'docker:%s\n' "$*" >>"$HOME/docker.log"
+case "$1" in
+  inspect) [ "$docker_state" = container ] ;;
+  image) [ "$2" = inspect ] && [ "$docker_state" = image ] ;;
+  build | run | start | exec) exit 0 ;;
+  *) exit 2 ;;
+esac
+EOF
+image=based-test:local
+inspect_calls=$(printf 'docker:inspect zmx-based\ndocker:image inspect %s' "$image")
+run_call="docker:run -d --name zmx-based --user vscode --volume $root:/workspaces/based --workdir /workspaces/based $image sleep infinity"
+exec_call='docker:exec -it --user vscode --workdir /workspaces/based zmx-based zsh -l'
+docker_state=image BASED_CONTAINER=docker BASED_IMAGE="$image" "$root/run"
+eq "$(cat "$HOME/docker.log")" "$(printf '%s\n' "$inspect_calls" "$run_call" "$exec_call")"
+
+: >"$HOME/docker.log"
+docker_state=missing BASED_CONTAINER=docker BASED_IMAGE="$image" "$root/run"
+eq "$(cat "$HOME/docker.log")" "$(printf '%s\n' "$inspect_calls" \
+  "docker:build --tag $image --file .devcontainer/Dockerfile ." "$run_call" "$exec_call")"
+
+: >"$HOME/docker.log"
+docker_state=container BASED_CONTAINER=docker BASED_IMAGE="$image" "$root/run"
+eq "$(cat "$HOME/docker.log")" "$(printf '%s\n' 'docker:inspect zmx-based' 'docker:start zmx-based' "$exec_call")"
 
 # Install dispatch is checked with a fake shell, never against the real home or package manager.
 mock sh <<'EOF'
